@@ -59,19 +59,37 @@ internal sealed class StorageServer : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly ConcurrentQueue<ServerRequest> _requests = new();
     private readonly Func<ServerRequest, ServerAnswer?> _answer;
-    private readonly X509Certificate2? _certificate;
+    private readonly SslStreamCertificateContext? _certificate;
+    private readonly Task _begins;
     private readonly Task _running;
+    private int _connections;
 
-    public StorageServer(Func<ServerRequest, ServerAnswer?> answer, X509Certificate2? certificate = null)
+    /// <param name="answer">Gives the answer to a request. Null closes the connection without one.</param>
+    /// <param name="certificate">With one, the server speaks TLS.</param>
+    /// <param name="between">Those that it sends along, between its own and the root.</param>
+    /// <param name="begins">It takes no connection until this is over. They wait. Null for at once.</param>
+    public StorageServer(
+        Func<ServerRequest, ServerAnswer?> answer,
+        X509Certificate2? certificate = null,
+        X509Certificate2Collection? between = null,
+        Task? begins = null
+    )
     {
         _answer = answer;
-        _certificate = certificate;
+        _begins = begins ?? Task.CompletedTask;
+        // Offline: the server must not look for a missing certificate itself.
+        _certificate = certificate is null
+            ? null
+            : SslStreamCertificateContext.Create(certificate, between, offline: true);
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         _running = RunAsync();
     }
 
     public int Port { get; }
+
+    /// <summary>How many connections have been opened so far, also those without a request.</summary>
+    public int Connections => Volatile.Read(ref _connections);
 
     /// <summary>All requests that have come so far.</summary>
     public IReadOnlyList<ServerRequest> Requests => [.. _requests];
@@ -91,9 +109,15 @@ internal sealed class StorageServer : IAsyncDisposable
         List<Task> open = [];
         try
         {
+#pragma warning disable VSTHRD003 // The test ends it.
+            await _begins.WaitAsync(_stop.Token);
+#pragma warning restore VSTHRD003
             while (true)
             {
-                open.Add(ServeAsync(await _listener.AcceptTcpClientAsync(_stop.Token), open.Count + 1));
+#pragma warning disable IDISP001 // Whoever serves it disposes of it.
+                TcpClient client = await _listener.AcceptTcpClientAsync(_stop.Token);
+#pragma warning restore IDISP001
+                open.Add(ServeAsync(client, Interlocked.Increment(ref _connections)));
             }
         }
         catch (Exception exception)
@@ -152,7 +176,7 @@ internal sealed class StorageServer : IAsyncDisposable
             await secure.AuthenticateAsServerAsync(
                 new SslServerAuthenticationOptions
                 {
-                    ServerCertificate = _certificate,
+                    ServerCertificateContext = _certificate,
                     // It would rather speak the later version.
                     ApplicationProtocols = [SslApplicationProtocol.Http2, SslApplicationProtocol.Http11],
                 },

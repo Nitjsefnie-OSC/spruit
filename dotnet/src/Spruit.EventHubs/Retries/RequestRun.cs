@@ -30,7 +30,7 @@ internal sealed class RequestRun<T>(
     private readonly long _began = clock.GetTimestamp();
     private readonly RequestSteps _steps = new(RequestNumbers.Next(), kind, hub);
 
-    /// <summary>The answer. There is one if the end says so.</summary>
+    /// <summary>The answer. There is one if the end says so. Otherwise it is what came with the last failure, if anything did.</summary>
     public T? Answer { get; private set; }
 
     private RequestTime Now
@@ -241,6 +241,7 @@ internal sealed class RequestRun<T>(
         }
         if (end is WaitEnd.Silence)
         {
+            Answer = default;
             _steps.TryIsOver(new TryOutcome(RetryFailure.NoAnswer), Now);
         }
         else if (end is not WaitEnd.Cancelled && cut is not null && !(limit <= cut))
