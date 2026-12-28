@@ -149,8 +149,8 @@ bytes of a live message, and read the hub's answer to the question how far a par
 
 **The next part is reading files in parts from storage,** so that this reader no longer needs them whole.
 
-What the partition cases leave out is listed on their page. The AMQP messages in `testdata/live/` are made up; recorded
-ones are still to come ([#19](https://github.com/pcshrosbree/spruit/issues/19)).
+What the partition cases leave out is listed on their page. The AMQP messages in `testdata/live/` are made up. The first
+14 recorded ones are in [`testdata/pairs/`](testdata/pairs/README.md), and more are to come ([#19](https://github.com/pcshrosbree/spruit/issues/19)).
 
 The spikes go on beside it. What they have still to find out decides the rules for the live
 reader, and for finding a time in the Capture files.
