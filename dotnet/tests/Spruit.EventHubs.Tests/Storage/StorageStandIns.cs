@@ -22,6 +22,30 @@ internal sealed class ToServer(int port, HttpMessageHandler handler, string host
             new ToServer(port, StorageConnection.CreateHandler(hub ?? new StorageMemory()), host)
         );
 
+    /// <summary>
+    /// The same, and it keeps hold of the stream of each connection. .NET closes a connection that nobody has any more when it next collects garbage. For
+    /// a test that looks who closes one, that would be a matter of chance.
+    /// </summary>
+    public static HttpClient ClientThatHolds(int port)
+    {
+        List<Stream> held = [];
+#pragma warning disable IDISP001 // The client disposes of it.
+        SocketsHttpHandler handler = StorageConnection.CreateHandler(new StorageMemory());
+#pragma warning restore IDISP001
+        Func<SocketsHttpPlaintextStreamFilterContext, CancellationToken, ValueTask<Stream>> makes =
+            handler.PlaintextStreamFilter.ShouldNotBeNull();
+        handler.PlaintextStreamFilter = async (connection, cancellationToken) =>
+        {
+            Stream stream = await makes(connection, cancellationToken);
+            lock (held)
+            {
+                held.Add(stream);
+            }
+            return stream;
+        };
+        return StorageConnection.CreateClient(new ToServer(port, handler));
+    }
+
     /// <summary>The same with .NET's own settings, but for the proxy: this machine may have one.</summary>
     public static HttpClient UsualClient(int port) =>
         new(new ToServer(port, new SocketsHttpHandler { UseProxy = false }));
@@ -83,7 +107,7 @@ internal static class SignedIn
 
 /// <summary>Counts how often the silence began anew.</summary>
 #pragma warning disable CA1001 // It holds nothing to free, as nobody asks for its wait handle.
-internal sealed class SilenceCount : ISilence
+internal sealed class SilenceCount : ITryReport
 #pragma warning restore CA1001
 {
     /// <summary>Of real time. Without the byte the test fails, and does not wait for ever.</summary>
@@ -101,6 +125,8 @@ internal sealed class SilenceCount : ISilence
     }
 
     public void StandStill() => throw new InvalidOperationException("Nobody has asked the credential.");
+
+    public void Holds(int bytes) { }
 
     /// <summary>Waits until it has begun anew more often than this.</summary>
     public async Task MoreThanAsync(int count)
