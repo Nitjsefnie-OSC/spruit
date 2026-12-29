@@ -79,6 +79,8 @@ internal sealed class FailingClock(TimeProvider clock) : TimeProvider
 public sealed class HubFailureSweepTests
 {
     private const string MadeUp = "made up";
+    private const string PauseTooMany = "the renewal needs a pause too many";
+    private const string SceneTooLong = "the scene has not ended";
 
     /// <summary>A mistake, and a lack of memory.</summary>
     private static readonly bool[] s_kinds = [false, true];
@@ -174,6 +176,53 @@ public sealed class HubFailureSweepTests
         );
     }
 
+    /// <summary>
+    /// The control for the scene's own waiting. After each failure of the credential the renewal waits for the clock, and the scene moves it on. It does so twice at most,
+    /// so that a pause too many is noticed.
+    /// </summary>
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    [InlineData(3, false)]
+    public async Task CredentialFailsAtARenewal_SceneWaitsForTwoPausesAtMost(int times, bool isEnough)
+    {
+        Scene scene = new(default, miscountsAt: 0, closes: false) { CredentialFails = times };
+
+        Exception? failure = await Record.ExceptionAsync(scene.PlayAsync);
+
+        (failure is null).ShouldBe(isEnough, failure?.Message);
+        failure?.Message.ShouldContain(PauseTooMany);
+        scene.CredentialFailedAt.ShouldBe(new double[] { 6900, 6930, 6960 }.Take(times));
+    }
+
+    /// <summary>
+    /// The control for the limit on a scene as a whole. The credential blocks its thread, and nothing goes on. No single wait of the scene would say so if it were the
+    /// scene's own thread.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SomethingBlocksAThread_SceneEndsByItsLimit(bool isTheScenesOwn)
+    {
+        using Blocked credential = new();
+        SetClock clock = new();
+        Scene scene = new(default, miscountsAt: 0, closes: false)
+        {
+            LimitClock = clock,
+            Blocks = isRenewal => isRenewal != isTheScenesOwn ? credential : null,
+        };
+
+        Task<Scene> playing = scene.PlayAsync();
+        await credential.Reached;
+        clock.Advance(Scene.Limit);
+        Exception? failure = await Record.ExceptionAsync(() => playing);
+
+        credential.LetGo();
+        failure.ShouldNotBeNull().Message.ShouldContain(SceneTooLong);
+        // Nothing else has held it up.
+        await SignInStage.SoonAsync(scene.Playing);
+    }
+
     private static async Task EachAsync(IEnumerable<Scene> scenes)
     {
         ConcurrentBag<Scene> played = [];
@@ -201,7 +250,7 @@ public sealed class HubFailureSweepTests
     {
         private readonly Plan _plan;
         private readonly bool _closes;
-        private readonly bool _isMiscounted;
+        private readonly int _miscountsAt;
         private readonly SignInStage _stage;
         private readonly FailingClock _clock;
         private readonly MiscountedSeat _miscounted;
@@ -219,14 +268,39 @@ public sealed class HubFailureSweepTests
 
         public Scene(Plan plan, int miscountsAt, bool closes)
         {
-            (_plan, _closes, _isMiscounted) = (plan, closes, miscountsAt > 0);
+            (_plan, _closes, _miscountsAt) = (plan, closes, miscountsAt);
             SetClock time = new();
             _clock = new FailingClock(time);
             _stage = new SignInStage(time, ofTheSignIn: _clock) { GivesAtOnce = 3600 };
             _clock.Fails = plan.At;
             _miscounted = new MiscountedSeat { FailsAt = miscountsAt };
             _stage.SignIn.Rules.AddSeat(_miscounted);
+            _stage.OnAsked = () =>
+            {
+                Blocks?.Invoke(_stage.Asked > 1)?.Wait();
+            };
         }
+
+        /// <summary>So often the credential fails at the last renewal. Each time, a pause follows.</summary>
+        public int CredentialFails { get; init; }
+
+        /// <summary>When it did, by the scene's clock.</summary>
+        public ConcurrentQueue<double> CredentialFailedAt { get; } = new();
+
+        /// <summary>
+        /// For all of it. It is longer than that of one wait, which can say more. It holds as long as the pool has a thread left. If it has none, <see cref="HungRun"/>
+        /// ends the run.
+        /// </summary>
+        public static readonly TimeSpan Limit = OwnThread.Limit + TimeSpan.FromMinutes(1);
+
+        /// <summary>What the limit goes by.</summary>
+        public TimeProvider LimitClock { get; init; } = TimeProvider.System;
+
+        /// <summary>What blocks the thread on which the credential is called, if anything. It gets whether the renewal is what calls.</summary>
+        public Func<bool, Blocked?>? Blocks { get; init; }
+
+        /// <summary>The scene itself. After its limit it can still go on.</summary>
+        public Task Playing { get; private set; } = Task.CompletedTask;
 
         public int Uses { get; private set; }
 
@@ -237,17 +311,28 @@ public sealed class HubFailureSweepTests
         /// <summary>All has failed that was to fail.</summary>
         public bool HasFailedAsPlanned =>
             _clock.Failures == (_plan.First > 0 ? 1 : 0) + (_plan.Second > 0 ? 1 : 0)
-            && _miscounted.HasFailed == _isMiscounted;
+            && _miscounted.HasFailed == _miscountsAt > 0;
 
-        public override string ToString() => $"{_plan}, miscounts at {_miscounted.FailsAt}, closes: {_closes}";
+        public override string ToString() => $"{_plan}, miscounts at {_miscountsAt}, closes: {_closes}";
 
         public async Task<Scene> PlayAsync()
         {
             try
             {
-                await PlayAllAsync();
+                // On another thread, so that this one can see the limit also if the scene blocks its own.
+                Playing = Task.Run(PlayAllAsync, SignInStage.Cancel);
+                try
+                {
+                    await Playing.WaitAsync(Limit, LimitClock, SignInStage.Cancel);
+                }
+                catch (TimeoutException limit) when (!Playing.IsCompleted)
+                {
+                    HubConnection.Observe(Playing);
+                    // It can still go on. So this looks at nothing else of it.
+                    throw new InvalidOperationException($"In the run with {this}, {_at}: {SceneTooLong}", limit);
+                }
             }
-            catch (Exception exception)
+            catch (Exception exception) when (Playing.IsCompleted)
             {
                 throw new InvalidOperationException($"In the run with {this}, {Now()}: {exception.Message}", exception);
             }
@@ -420,40 +505,82 @@ public sealed class HubFailureSweepTests
                 isOpen = await OpenAsync(seat);
             }
             isOpen.ShouldBeTrue();
-            await RenewsAsync(seat, from: 3330, until: 7200);
+            await RenewsAsync(seat, until: 7200, pausesAtMost: 3);
             _stage.GivesAtOnce = 10800;
-            await RenewsAsync(seat, from: 6900, until: 10800);
+            int left = CredentialFails;
+            _stage.OnAsked = () =>
+            {
+                if (Interlocked.Decrement(ref left) >= 0)
+                {
+                    CredentialFailedAt.Enqueue(_stage.Clock.GetElapsedTime(0).TotalSeconds);
+                    throw new InvalidOperationException(MadeUp);
+                }
+            };
+            _stage.At(6900);
+            await RenewsAsync(seat, until: 10800, pausesAtMost: 2);
             _receiving[^1].HasToEnd.IsCompleted.ShouldBeFalse();
         }
 
         /// <summary>
         /// Until the hub has taken a token there that lasts so long. What had failed before can be noted only now: in the fetch, on another thread. Its pause begins then,
-        /// so the time goes on by one more pause, and by two at most. And it can have stopped the renewal, or ended this read too. Then a receiver opens once more, as it
-        /// would in a program, and that is the last time.
+        /// so the time goes on by one more pause, and by so many at most. And it can have stopped the renewal, or ended this read too. Then a receiver opens once more, as
+        /// it would in a program, and that is the last time.
         /// </summary>
-        private async Task RenewsAsync(HubSeat seat, double from, double until)
+        /// <remarks>
+        /// The clock moves only once all is quiet, and then to the moment that the rules name. This ends only then too, so that nothing is left over for the scene's next
+        /// step. So a machine that gives the renewal no thread for a while fails nothing here, and a renewal that stands still does. What runs never waits for the clock in
+        /// this scene: the credential, the strategy and the hub answer at once.
+        /// </remarks>
+        private async Task RenewsAsync(HubSeat seat, double until, int pausesAtMost)
         {
-            _at = $"at the renewal from {from}";
-            for (int pauses = 0; pauses < 3; pauses++)
+            _at = $"while the clock stood still for a token until {until}";
+            for (int pauses = 0; ; pauses++)
             {
-                _stage.At(from + (30 * pauses));
-                long began = TimeProvider.System.GetTimestamp();
-                while (TimeProvider.System.GetElapsedTime(began) < TimeSpan.FromSeconds(2))
+                Look look = default;
+                await SignInStage.UntilAsync(() =>
                 {
-                    if (LastsUntil(seat, until))
-                    {
-                        return;
-                    }
-                    if (!_hasOpenedAgain && (_stage.SignIn.Rules.IsStopped || _receiving[^1].HasToEnd.IsCompleted))
+                    look = LookAt(seat, until);
+                    if (look.NeedsReceiver)
                     {
                         _hasOpenedAgain = true;
                         _receiving.Add(seat.Receives());
+                        return false;
                     }
-                    await Task.Yield();
+                    return look.IsQuiet && (look.IsRenewed || look.Next is not null);
+                });
+                if (look.IsRenewed)
+                {
+                    return;
                 }
+                TimeSpan wait = look.Next.ShouldNotBeNull();
+                pauses.ShouldBeLessThan(pausesAtMost, PauseTooMany);
+                wait.ShouldBeLessThanOrEqualTo(HubTokenRules.Pause);
+                _stage.At((_stage.Clock.GetElapsedTime(0) + wait).TotalSeconds);
             }
-            LastsUntil(seat, until).ShouldBeTrue();
         }
+
+        /// <summary>
+        /// How the renewal stands, seen in one step. All is quiet if no fetch and no call of the hub runs, nothing is due, and the renewal has set its timer for what comes
+        /// next. An attempt alone can wait for the clock, so it does not count as running.
+        /// </summary>
+        private Look LookAt(HubSeat seat, double until)
+        {
+            lock (_stage.SignIn.Gate)
+            {
+                HubTokenRules rules = _stage.SignIn.Rules;
+                TimeSpan? next = rules.NextIn(_stage.SignIn.Now);
+                bool isRenewed = LastsUntil(seat, until);
+                bool runs = rules.Renewal is not null || rules.Seats.Any(static one => one.Current is not null);
+                bool sleeps =
+                    next is not { } time || _stage.Clock.WaitsAtMostUntil(_stage.Clock.GetElapsedTime(0) + time);
+                // Only a renewal that is still to come needs another receiver. If this read has ended although its token was renewed, that has to be seen.
+                bool needsReceiver =
+                    !isRenewed && !_hasOpenedAgain && (rules.IsStopped || _receiving[^1].HasToEnd.IsCompleted);
+                return new Look(isRenewed, needsReceiver, !runs && !(next <= TimeSpan.Zero) && sleeps, next);
+            }
+        }
+
+        private readonly record struct Look(bool IsRenewed, bool NeedsReceiver, bool IsQuiet, TimeSpan? Next);
 
         /// <summary>Nothing goes out any more, the renewal has left its fetch, and nobody can open.</summary>
         private async Task IsClosedAsync(HubSeat seat)
