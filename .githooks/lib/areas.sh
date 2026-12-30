@@ -64,7 +64,8 @@ touches() {
 }
 
 # touched REGEX: print true if any path on stdin matches REGEX, and false if none does. Fails if grep
-# fails, for example on a broken REGEX, so that an error never reads as "not touched". CI uses it.
+# fails, for example on a broken REGEX, so that an error never reads as "not touched". The hooks and
+# CI use it.
 touched() {
     _touched_status=0
     touches "$1" || _touched_status=$?

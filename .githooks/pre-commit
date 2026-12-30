@@ -36,25 +36,31 @@ if [ -z "$STAGED" ]; then
     exit 0
 fi
 
+# An error in touched ends the hook here, before any check runs, so the commit stops.
+markdown=$(printf '%s\n' "$STAGED" | touched '\.md$')
+rust=$(printf '%s\n' "$STAGED" | touched "$RUST_CODE")
+dotnet=$(printf '%s\n' "$STAGED" | touched "$DOTNET_CODE")
+# Only staged C# under spikes/, or the spike recipes, need the .NET SDK here; CI's spikes job
+# uses the wider SPIKES area.
+spikes=$(printf '%s\n' "$STAGED" | touched '^(spikes/.*\.cs$|just/spikes\.just$)')
+
 echo "pre-commit: running checks..."
 
 par_start "lint" "sh .githooks/lib/repo-check.sh lint"
 
-if printf '%s\n' "$STAGED" | touches '\.md$'; then
+if [ "$markdown" = true ]; then
     par_start "links" "sh .githooks/lib/repo-check.sh links"
 fi
 
-if printf '%s\n' "$STAGED" | touches "$RUST_CODE"; then
+if [ "$rust" = true ]; then
     par_start "rust" "just rust-fmt-check rust-clippy"
 fi
 
-if printf '%s\n' "$STAGED" | touches "$DOTNET_CODE"; then
+if [ "$dotnet" = true ]; then
     par_start "dotnet" "just dotnet-format-check"
 fi
 
-# Only staged C# under spikes/, or the spike recipes, need the .NET SDK here; CI's spikes job
-# uses the wider SPIKES area.
-if printf '%s\n' "$STAGED" | touches '^(spikes/.*\.cs$|just/spikes\.just$)'; then
+if [ "$spikes" = true ]; then
     par_start "spikes" "just spikes-format-check"
 fi
 

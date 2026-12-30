@@ -50,14 +50,9 @@ while read -r _local_ref local_sha _remote_ref _remote_sha; do
 $FILES"
 done
 
-run_rust=false
-run_dotnet=false
-if printf '%s\n' "$CHANGED" | touches "$RUST_CODE|$SHARED"; then
-    run_rust=true
-fi
-if printf '%s\n' "$CHANGED" | touches "$DOTNET_CODE|$SHARED"; then
-    run_dotnet=true
-fi
+# An error in touched ends the hook here, so the push stops.
+run_rust=$(printf '%s\n' "$CHANGED" | touched "$RUST_CODE|$SHARED")
+run_dotnet=$(printf '%s\n' "$CHANGED" | touched "$DOTNET_CODE|$SHARED")
 
 if [ "$run_rust" = false ] && [ "$run_dotnet" = false ]; then
     exit 0
