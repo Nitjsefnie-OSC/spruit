@@ -1,0 +1,114 @@
+name: OSC site check, old and new
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: 'Git branch, tag, or 40-character commit SHA to validate'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  TESTINGPLATFORM_TELEMETRY_OPTOUT: true
+jobs:
+  build:
+    name: check
+    if: 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ inputs.target_ref }}
+        persist-credentials: false
+    - name: Provenance
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "tested_target_ref=${{ inputs.target_ref }}"
+        checked_out_sha="$(git -c safe.directory='*' rev-parse HEAD)"
+        if [[ ! "$checked_out_sha" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::git rev-parse HEAD did not produce a 40-character commit SHA: $checked_out_sha"
+          exit 1
+        fi
+        printf 'checked-out SHA: %s\n' "$checked_out_sha"
+    - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+      with:
+        global-json-file: global.json
+        dotnet-version: 10.0.x
+    - name: Install the Rust toolchain from rust-toolchain.toml
+      run: rustup toolchain install
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+      with:
+        node-version: '24'
+    - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87
+      with:
+        tool: just@1.59.0
+    - name: Build the site
+      run: just docs-build
+    - name: Get the old script
+      shell: bash
+      run: |
+        git fetch -q --depth=1 https://github.com/pcshrosbree/spruit main
+        git show FETCH_HEAD:docs/site/check-site.mjs > docs/site/old-check.mjs
+        ! diff docs/site/old-check.mjs docs/site/check-site.mjs
+    - name: The new check on the site as built
+      run: node docs/site/check-site.mjs docs/site/_site google-chrome
+    - name: One glyph twice, another missing
+      if: always()
+      shell: bash
+      run: |
+        cp -r docs/site/_site "$RUNNER_TEMP/twice"
+        python3 - "$RUNNER_TEMP/twice/index.html" <<'P'
+        import re, sys
+        p = sys.argv[1]; s = open(p, encoding='utf-8').read()
+        n = s.count('/gap-24.svg'), s.count('/gap-24-dark.svg')
+        assert n == (1, 1), n
+        open(p, 'w', encoding='utf-8').write(s.replace('/gap-24', '/merge-24'))
+        P
+        for script in old-check check-site; do
+          code=0; node "docs/site/$script.mjs" "$RUNNER_TEMP/twice" google-chrome > "$script.log" 2>&1 || code=$?
+          grep -E 'FAIL|brand|glyph' "$script.log" || true
+          echo "RESULT glyphs $script.mjs: exit $code"
+          echo "$code" > "$script.code"
+        done
+        [ "$(cat old-check.code)" = 0 ] && [ "$(cat check-site.code)" = 1 ]
+    - name: Chrome answers for 3 seconds with no page
+      if: always()
+      shell: bash
+      run: |
+        cat > "$RUNNER_TEMP/late-chrome" <<'P'
+        #!/usr/bin/env node
+        // Starts Chrome with a profile of its own, and answers for it: no page for 3 seconds, then Chrome's own list.
+        const { spawn } = require('node:child_process'), http = require('node:http'), fs = require('node:fs'), path = require('node:path');
+        const args = process.argv.slice(2), at = args.findIndex(a => a.startsWith('--user-data-dir='));
+        const profile = args[at].split('=')[1], real = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'real-'));
+        args[at] = `--user-data-dir=${real}`;
+        const chrome = spawn('google-chrome', args, { stdio: 'ignore' });
+        process.on('SIGTERM', () => { chrome.kill(); fs.appendFileSync(process.env.TRIES, `${tries}\n`); process.exit(0); });
+        let tries = 0, start;
+        http.createServer(async (q, r) => {
+          tries++; start ??= Date.now();
+          let list = '[]';
+          if (Date.now() - start > 3000) {
+            const port = fs.readFileSync(path.join(real, 'DevToolsActivePort'), 'utf8').split('\n')[0];
+            list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).text();
+          }
+          r.end(list);
+        }).listen(0, '127.0.0.1', function () { fs.writeFileSync(path.join(profile, 'DevToolsActivePort'), `${this.address().port}\n`); });
+        P
+        chmod +x "$RUNNER_TEMP/late-chrome"
+        for script in old-check check-site; do
+          code=0; from=$(date +%s%N)
+          TRIES="$PWD/$script.tries" node "docs/site/$script.mjs" docs/site/_site "$RUNNER_TEMP/late-chrome" > "$script.log" 2>&1 || code=$?
+          grep -E 'FAIL|could not' "$script.log" || true
+          echo "RESULT start $script.mjs: exit $code after $(( ($(date +%s%N) - from) / 1000000 )) ms, $(cat "$script.tries") tries"
+          echo "$code" > "$script.code"
+        done
+        [ "$(cat old-check.code)" = 2 ] && [ "$(cat check-site.code)" = 0 ]
