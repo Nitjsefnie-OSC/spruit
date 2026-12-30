@@ -122,7 +122,9 @@ for (let i = 0; i < 150 && !target && !chromeError; i++) {
   try {
     const port = (await readFile(portFile, 'utf8')).split('\n')[0].trim();
     target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(t => t.type === 'page');
-  } catch { await sleep(200); }
+  } catch { /* Chrome has not written its port yet, or does not answer. */ }
+  // Chrome can also answer before it lists a page.
+  if (!target) await sleep(200);
 }
 if (!target) {
   console.error(`could not start ${chromeBin}${chromeError ? `: ${chromeError.message}` : ''}`);
@@ -206,6 +208,10 @@ const brand = `(async () => {
 // The logo each theme must show, and the end of each documentation glyph's file name.
 const LOGO = { light: 'spruit-lockup-horizontal.svg', dark: 'spruit-lockup-horizontal-dark.svg' };
 const GLYPH = { light: /-24\.svg$/, dark: /-24-dark\.svg$/ };
+// The glyphs of a drawing's lane and of the nine ideas on the home page, in the order they show.
+const LANE = ['archive', 'seam', 'live-stream'];
+const IDEAS = ['partition', 'archive', 'seam', 'live-stream', 'gap', 'checkpoint', 'group', 'merge', 'watermark'];
+const glyphNames = glyphs => glyphs.map(g => g.src.match(/([a-z-]+)-24/)?.[1] ?? g.src).join(' ');
 
 try {
   await cdp('Runtime.enable'); await cdp('Page.enable'); await cdp('Network.enable');
@@ -537,6 +543,8 @@ try {
       `index.html (${scheme}): the top bar and both logos did not load within 10 seconds`);
     const b = await evaluate(brand) ?? {};
     const glyphs = b.glyphs ?? [];
+    const names = glyphNames(glyphs);
+    const expected = [...LANE, ...IDEAS].join(' ');
     const problems = [
       ...(b.bg === PALETTE[scheme].bg ? [] : [`background ${b.bg}, not ${PALETTE[scheme].bg}`]),
       ...(b.text === PALETTE[scheme].text ? [] : [`text colour ${b.text}, not ${PALETTE[scheme].text}`]),
@@ -545,7 +553,7 @@ try {
       ...(b.logo ? [] : [`the logo shown (${b.logoSrc}) is not one that loaded`]),
       ...(b.logoSrc?.endsWith(`/${LOGO[scheme]}`) ? [] : [`the logo shown is ${b.logoSrc}, not ${LOGO[scheme]}`]),
       ...(b.ideas === 9 ? [] : [`${b.ideas} ideas on the home page show one glyph, not 9`]),
-      ...(glyphs.length === 12 ? [] : [`${glyphs.length} glyphs show on the home page, not 12: three on the lane, and one for each idea`]),
+      ...(names === expected ? [] : [`the glyphs on the home page are "${names}", not "${expected}": three on the lane, and one for each idea`]),
       ...glyphs.filter(g => !g.loaded || !GLYPH[scheme].test(g.src)).map(g => `glyph ${g.src}: ${g.loaded ? 'not this theme\'s' : 'did not load'}`),
       ...pageErrors().map(e => `console error: ${e}`),
     ];
@@ -556,8 +564,7 @@ try {
     await open('concepts/reader.html');
     await settle(navReady, `concepts/reader.html (${scheme}): the top bar did not load within 10 seconds`);
     const lane = (await evaluate(brand))?.glyphs ?? [];
-    const names = lane.map(g => g.src.match(/([a-z-]+)-24/)?.[1]).join(' ');
-    if (names.replaceAll('-dark', '') === 'archive seam live-stream' && lane.every(g => g.loaded && GLYPH[scheme].test(g.src))) console.log(`ok   concepts/reader.html, ${scheme} theme: the glyphs`);
+    if (glyphNames(lane) === LANE.join(' ') && lane.every(g => g.loaded && GLYPH[scheme].test(g.src))) console.log(`ok   concepts/reader.html, ${scheme} theme: the glyphs`);
     else fail(`concepts/reader.html, ${scheme} theme: the glyphs are ${lane.map(g => `${g.src}${g.loaded ? '' : ' (did not load)'}`).join(', ') || 'missing'}`);
   }
 
