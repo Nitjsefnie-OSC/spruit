@@ -28,6 +28,9 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: true
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
   TESTINGPLATFORM_TELEMETRY_OPTOUT: true
+defaults:
+  run:
+    shell: bash
 jobs:
   build:
     name: Build and check the site
