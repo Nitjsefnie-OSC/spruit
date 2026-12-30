@@ -1,0 +1,32 @@
+name: OSC links in raw HTML
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  links:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_ref }}
+          persist-credentials: false
+      - run: echo "checked-out SHA $(git rev-parse HEAD)"
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+          dotnet-version: 10.0.x
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: just@1.59.0
+      - name: Add raw links to a page and build
+        run: |
+          printf '\n%s\n' "<p id=\"probe\"><a href=\"../../AGENTS.md\">p1</a> <a href='../../AGENTS.md'>p2</a> <a href = '../../AGENTS.md'>p3</a> <A HREF='../../AGENTS.md'>p4</A> <a href='reader.md'>p5</a></p>" "Inline <a href='../../AGENTS.md'>p6</a> text." >> docs/design/reader.md
+          just docs-build
+          grep -rhoE "<a [^>]*>p[1-6]</a>" docs/site/_site --include=reader.html -i
