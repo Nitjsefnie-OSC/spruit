@@ -37,6 +37,9 @@ function githubUrl(model, href) {
   return git.repo + '/' + kind + '/' + git.branch + '/' + target + (path.slice(-1) === '/' ? '/' : '') + fragment;
 }
 
+// A link's address, in either quote form, since HTML allows both. LinkTests reads this line.
+var linkAddress = /(<a\b[^>]*?\shref\s*=\s*(["']))([\s\S]*?)\2/gi;
+
 // A relative link left as written: not "~/", not a fragment, not rooted, and with no scheme.
 function leftAsWritten(href) {
   return href !== '' && !/^(~\/|#|\/|[A-Za-z][A-Za-z0-9+.-]*:)/.test(href);
@@ -99,8 +102,8 @@ exports.postTransform = function (model) {
     model.conceptual = markReferences(drawStates(dressTop(model.conceptual), model._rel || ''));
   }
   if (model.conceptual && model.path && model._gitContribute) {
-    model.conceptual = model.conceptual.replace(/(<a\b[^>]*?\shref=")([^"]*)"/g, function (all, start, href) {
-      return leftAsWritten(href) ? start + githubUrl(model, href) + '"' : all;
+    model.conceptual = model.conceptual.replace(linkAddress, function (all, start, quote, href) {
+      return leftAsWritten(href) ? start + githubUrl(model, href) + quote : all;
     });
   }
   return model;

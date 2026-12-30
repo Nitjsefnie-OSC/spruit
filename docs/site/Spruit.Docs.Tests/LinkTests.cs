@@ -132,21 +132,24 @@ public sealed partial class LinkTests
     }
 
     /// <summary>
-    /// Whether a source file holds a complete region that DocFX can include: a <c>&lt;name&gt;</c> tag
-    /// followed later by <c>&lt;/name&gt;</c>, or a <c>#region name</c> line closed by its own
-    /// <c>#endregion</c>, counting nested regions. An opening marker alone does not count, and
-    /// neither does a nested region's <c>#endregion</c>.
+    /// Whether a source file holds a complete region that DocFX can include: a comment line with only
+    /// the tag <c>&lt;name&gt;</c>, followed later by one with only <c>&lt;/name&gt;</c>, or a
+    /// <c>#region name</c> line closed by its own <c>#endregion</c>, counting nested regions. An
+    /// opening marker alone does not count, and neither does a nested region's <c>#endregion</c>. A
+    /// marker counts only where DocFX reads it, at the start of a line: not in a string, in prose or
+    /// after <c>//</c>.
     /// </summary>
     internal static bool HasRegion(string source, string region)
     {
-        var open = source.IndexOf($"<{region}>", StringComparison.Ordinal);
-        if (open >= 0 && source.IndexOf($"</{region}>", open, StringComparison.Ordinal) > open)
+        var lines = source.Split('\n').Select(l => l.TrimEnd('\r')).ToList();
+        var open = lines.FindIndex(l => IsTagLine(l, region));
+        if (open >= 0 && lines.FindIndex(open, l => IsTagLine(l, $"/{region}")) > open)
         {
             return true;
         }
-        var start = $@"#region\s+{Regex.Escape(region)}\s*$";
+        var start = $@"^\s*#region\s+{Regex.Escape(region)}\s*$";
         int? depth = null; // null until the region opens; then the depth of regions nested in it
-        foreach (var line in source.Split('\n').Select(l => l.TrimEnd('\r')))
+        foreach (var line in lines)
         {
             if (depth is null)
             {
@@ -155,11 +158,11 @@ public sealed partial class LinkTests
                     depth = 0;
                 }
             }
-            else if (Regex.IsMatch(line, @"^\s*(?://|')?\s*#region\b", RegexOptions.None, TimeSpan.FromSeconds(1)))
+            else if (Regex.IsMatch(line, @"^\s*#region\b", RegexOptions.None, TimeSpan.FromSeconds(1)))
             {
                 depth++;
             }
-            else if (Regex.IsMatch(line, @"^\s*(?://|')?\s*#endregion\b", RegexOptions.None, TimeSpan.FromSeconds(1)))
+            else if (Regex.IsMatch(line, @"^\s*#endregion\b", RegexOptions.None, TimeSpan.FromSeconds(1)))
             {
                 if (depth == 0)
                 {
@@ -170,6 +173,15 @@ public sealed partial class LinkTests
         }
         return false;
     }
+
+    /// <summary>Whether a line is a comment that holds only this tag, in one of the comment forms DocFX reads tags in.</summary>
+    private static bool IsTagLine(string line, string tag) =>
+        Regex.IsMatch(
+            line,
+            $@"^\s*(?:(?://|#|--|'|%|;|rem)\s*<{Regex.Escape(tag)}>|<!--\s*<{Regex.Escape(tag)}>\s*-->)\s*$",
+            RegexOptions.IgnoreCase,
+            TimeSpan.FromSeconds(1)
+        );
 
     private static string RegionName(string suffix)
     {
@@ -230,14 +242,43 @@ public sealed partial class LinkTests
         urls.ShouldBe([url]);
     }
 
+    // DocFX runs the template, not these tests, so they try the expression with which it finds the links to rewrite.
+    // A form that the check above reads and the template does not would pass here and lead nowhere on the site.
+    [Theory]
+    [InlineData("<a href=\"../../AGENTS.md\">x</a>")]
+    [InlineData("<a href='../../AGENTS.md'>x</a>")]
+    [InlineData("<a class=\"c\" href = '../../AGENTS.md'>x</a>")]
+    [InlineData("<A HREF='../../AGENTS.md'>x</A>")]
+    public void Template_LinkInEitherQuote_IsRewritten(string html)
+    {
+        var script = File.ReadAllText(Path.Combine(Site.Instance.Folder, "template", "conceptual.extension.js"));
+        var expression = Regex
+            .Match(script, @"^var linkAddress = /(?<it>.+)/gi;$", RegexOptions.Multiline, TimeSpan.FromSeconds(1))
+            .Groups["it"]
+            .Value;
+        expression.ShouldNotBeEmpty();
+
+        var link = Regex.Match(html, expression, RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1));
+
+        link.Groups[3].Value.ShouldBe(HtmlLink().Match(html).Groups["url"].Value);
+        link.Groups[3].Value.ShouldBe("../../AGENTS.md");
+    }
+
     // Each case breaks or completes one form of region.
     [Theory]
     [InlineData("// <snippet>\ncode\n// </snippet>\n", true)]
     [InlineData("// <snippet>\ncode\n", false)] // tag opened, never closed
     [InlineData("// </snippet>\ncode\n// <snippet>\n", false)] // closed before it opens
+    [InlineData("    # <snippet>\ncode\n    # </snippet>\n", true)]
+    [InlineData("<!-- <snippet> -->\ncode\n<!-- </snippet> -->\n", true)]
+    [InlineData("var open = \"<snippet>\";\n// </snippet>\n", false)] // opened only in a string
+    [InlineData("// <snippet>\nvar close = \"</snippet>\";\n", false)] // closed only in a string
+    [InlineData("// Put <snippet> first\n// and </snippet> last.\n", false)] // tags in prose
     [InlineData("#region snippet\ncode\n#endregion\n", true)]
     [InlineData("#region snippet\ncode\n", false)] // region opened, never closed
     [InlineData("#endregion\n#region snippet\ncode\n", false)] // the only end comes before it
+    [InlineData("// Begin with #region snippet\ncode\n#endregion\n", false)] // the start is prose
+    [InlineData("#region snippet\ncode\n// #endregion\n", false)] // the end is commented out
     public void Includes_Regions_MustBeComplete(string source, bool complete)
     {
         HasRegion(source, "snippet").ShouldBe(complete);
