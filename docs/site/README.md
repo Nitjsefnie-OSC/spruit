@@ -158,8 +158,8 @@ has that region complete: its opening and closing markers, in order.
 - in windows from 768 pixels on, each name in the top bar stands on one line, and nothing goes beyond the edge;
 - in windows up to 640 pixels, a wide table with longer texts is a list, with every column in sight. The browser still reports
   the same tables, rows and cells to a screen reader. Four pages are measured, at 320, 640 and 641 pixels, two of them with a table that stays as it is;
-- the palette, the logo and the home page's nine documentation glyphs follow the reader's light
-  or dark preference. IBM Plex Sans, the logo and the glyphs load;
+- the palette, the logo and the documentation glyphs follow the reader's light or dark preference.
+  IBM Plex Sans, the logo and the glyphs load, and each glyph on the home page is the expected one, by name;
 - in both themes, each kind of word in code that the template's styles name has a contrast of at least 4.5 to its ground,
   and keywords, strings, comments and plain code differ in colour. Two pages are measured, with every kind put into a block;
 - once the search index is ready, a search for "invariants" lists the invariants page;
